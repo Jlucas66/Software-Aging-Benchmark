@@ -125,7 +125,8 @@ def cmd_check(cfg: WukongConfig, inst: WukongInstall, args) -> int:
         p = cfg.profile_path(t)
         if p.exists():
             ui = GameIni.load(p).ui()
-            key = tuple(sorted(ui.items()))
+            key = tuple(sorted(ui.items())) + tuple(sorted(
+                (sec, k, v) for sec, kv in (t.get("engine_ini") or {}).items() for k, v in kv.items()))
             if key in seen:
                 bad(f"{t['name']} e IGUAL ao perfil {seen[key]}: o jogo nao foi reconfigurado entre um "
                     "'perfil salvar' e outro (abra o tool, ajuste, saia pelo botao do tool e so entao salve)")
@@ -143,7 +144,9 @@ def cmd_check(cfg: WukongConfig, inst: WukongInstall, args) -> int:
                 problems += 1
             ok(f"{t['name']:<16} Dlss={ui.get('Dlss')} SR={ui.get('SuperResolutionSampling')} "
                f"InsertFrame={ui.get('InsertFrame')} Rtx={ui.get('Rtx')}/{ui.get('RtxLevel')} "
-               f"ImageQuality={ui.get('ImageQuality')}")
+               f"ImageQuality={ui.get('ImageQuality')}"
+               + ("  + Engine.ini: " + ", ".join(f"{k}={v}" for kv in t["engine_ini"].values() for k, v in kv.items())
+                  if t.get("engine_ini") else ""))
         else:
             bad(f"{t['name']:<16} sem perfil: configure no jogo e rode 'python wukong.py perfil salvar {t['perfil']}'")
             problems += 1

@@ -396,6 +396,12 @@ class WukongInstall:
         return self.install_dir / INI_REL if self.install_dir else None
 
     @property
+    def engine_ini(self) -> Path | None:
+        """Engine.ini do tool (mesma pasta do GameUserSettings.ini): variaveis da Unreal que o
+        menu nao oferece, ex. r.AntiAliasingMethod=0 (sem anti-aliasing/upscaling temporal)."""
+        return self.ini.with_name("Engine.ini") if self.ini else None
+
+    @property
     def exe(self) -> Path | None:
         return self.install_dir / "b1" / "Binaries" / "Win64" / GAME_EXE if self.install_dir else None
 
@@ -516,7 +522,8 @@ class WukongConfig:
         for t in raw["tests"]:
             self.tests.append({"id": int(t["id"]), "name": t["name"], "features": list(t.get("features", [])),
                                "perfil": t.get("perfil", t["name"]), "ui": dict(t.get("ui", {})),
-                               "escalabilidade": dict(t.get("escalabilidade", {}))})
+                               "escalabilidade": dict(t.get("escalabilidade", {})),
+                               "engine_ini": {sec: dict(kv) for sec, kv in (t.get("engine_ini") or {}).items()}})
         names = [t["name"] for t in self.tests]
         if len(names) != len(set(names)):
             raise SystemExit(f"{self.tests_path.name}: existem testes com o mesmo nome.")
@@ -573,6 +580,7 @@ class WukongSession:
             self.dir = base.with_name(f"{base.name}_{n}")
             n += 1
         self.dir.mkdir(parents=True)
+        self.engine_ini_original: str | None = None   # Engine.ini do jogo antes da sessao
         import platform as _pf
         w = cfg.w
         self.data = {
@@ -623,7 +631,31 @@ class WukongRunner:
         entry["perfil"] = test["perfil"] if self.cfg.profile_path(test).exists() else "(ini atual do jogo)"
         entry["configuracao_pedida"] = ini.summary()
         (self.session.dir / f"{test['name']}_GameUserSettings.ini").write_text(ini.text(), encoding="utf-8")
+        self.apply_engine_ini(test, entry)
         return ini
+
+    def apply_engine_ini(self, test: dict, entry: dict):
+        """Engine.ini = o original do jogo + as variaveis do teste. Sem variaveis no teste, volta
+        o original (assim um teste nunca herda as variaveis do anterior)."""
+        path = self.inst.engine_ini
+        if path is None:
+            return
+        base = self.session.engine_ini_original
+        text = base if base is not None else ""
+        extra = test.get("engine_ini") or {}
+        if extra:
+            ini = GameIni(text)
+            for section, values in extra.items():
+                for k, v in values.items():
+                    ini.set(section, k, str(v))
+            text = ini.text()
+            entry["engine_ini"] = extra
+            self.log.info("Engine.ini do teste: %s", "; ".join(f"[{s}] {k}={v}" for s, kv in extra.items()
+                                                                  for k, v in kv.items()))
+        if text or path.exists():
+            path.write_text(text, encoding="utf-8")
+        if extra:
+            (self.session.dir / f"{test['name']}_Engine.ini").write_text(text, encoding="utf-8")
 
     def launch(self) -> int | None:
         kill_game()
@@ -953,6 +985,10 @@ def run_session(cfg: WukongConfig, tests: list[dict], duration_s: float, manual:
     log.info("Sessao: %s", session.dir)
     backup = session.dir / "GameUserSettings.original.ini"
     shutil.copy2(inst.ini, backup)
+    eng = inst.engine_ini
+    session.engine_ini_original = eng.read_text(encoding="utf-8-sig", errors="ignore") if eng and eng.exists() else None
+    if session.engine_ini_original is not None:
+        (session.dir / "Engine.original.ini").write_text(session.engine_ini_original, encoding="utf-8")
     cooldown_s = float(cfg.bench["run"].get("cooldown_minutes", 10)) * 60
     runner = WukongRunner(cfg, inst, session, gpu, log)
     runner.manual = manual
@@ -972,6 +1008,11 @@ def run_session(cfg: WukongConfig, tests: list[dict], duration_s: float, manual:
         time.sleep(2)
         try:
             shutil.copy2(backup, inst.ini)
+            if eng is not None:
+                if session.engine_ini_original is None:
+                    eng.unlink(missing_ok=True)
+                else:
+                    eng.write_text(session.engine_ini_original, encoding="utf-8")
             log.info("Configuracoes originais do Benchmark Tool restauradas.")
         except OSError as e:
             log.warning("Nao consegui restaurar o GameUserSettings.ini: %s (copia em %s)", e, backup)

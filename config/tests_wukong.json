@@ -30,6 +30,11 @@
   },
 
   "tests": [
+    // Controle SEM nenhuma tecnica temporal (nem TSR nem DLSS): mesmo perfil do teste 1, mais
+    // r.AntiAliasingMethod=0 no Engine.ini do tool (o menu nao tem essa opcao). Confira com
+    // "python wukong.py validar --tests 0": a imagem fica serrilhada e o FPS sobe um pouco.
+    { "id": 0, "name": "00_sem_upscaling", "perfil": "01_sem_dlss", "features": ["sem_aa"],
+      "engine_ini": { "SystemSettings": { "r.AntiAliasingMethod": "0" } } },
     { "id": 1, "name": "01_sem_dlss",   "perfil": "01_sem_dlss",   "features": [] },
     { "id": 2, "name": "02_dlss",       "perfil": "02_dlss",       "features": ["dlss"] },
     { "id": 3, "name": "03_dlss_fg",    "perfil": "03_dlss_fg",    "features": ["dlss", "fg"] },
