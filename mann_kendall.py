@@ -32,7 +32,7 @@ from pathlib import Path
 import pandas as pd
 
 from bench.aging import (METRICS, Params, analyze_csv, analyze_test, comparison_table,
-                         console_summary, from_result, plot_test)
+                         console_summary, from_result, plot_test, summary_table)
 from bench.dataset import find_sessions, load_session
 
 
@@ -72,7 +72,7 @@ def main() -> int:
     met.add_argument("--metodo", choices=["hamed_rao", "original"], default="hamed_rao",
                      help="qual variante decide a tendencia (as duas sao sempre calculadas) [hamed_rao]")
     met.add_argument("--max-lag", type=int, default=None, help="maior lag na correcao de Hamed-Rao [todos]")
-    met.add_argument("--metricas", default="", help=f"metricas a analisar, separadas por virgula [todas: {', '.join(METRICS)}]")
+    met.add_argument("--metricas", default="", help=f"metricas a analisar, separadas por virgula [todas as colunas medidas: {', '.join(METRICS)}]")
 
     ap.add_argument("--saida", type=Path, help="pasta de saida [BenchmarkRuns/analises/mann_kendall_<data>]")
     ap.add_argument("--sem-graficos", action="store_true", help="nao gerar os PNGs")
@@ -88,7 +88,7 @@ def main() -> int:
         params.metrics = [m.strip() for m in args.metricas.split(",") if m.strip()]
         unknown = [m for m in params.metrics if m not in METRICS]
         if unknown and not args.csv:
-            ap.error(f"metricas desconhecidas: {', '.join(unknown)}. Opcoes: {', '.join(METRICS)}")
+            print(f"  aviso: {', '.join(unknown)} nao sao variaveis conhecidas; analisadas se existirem no CSV")
 
     out = args.saida or results_dir / "analises" / f"mann_kendall_{datetime.now():%Y-%m-%d_%H-%M-%S}"
     out.mkdir(parents=True, exist_ok=True)
@@ -120,7 +120,7 @@ def main() -> int:
                     if plot_data and not args.sem_graficos:
                         gdir = out / "graficos"
                         gdir.mkdir(exist_ok=True)
-                        plot_test(test, plot_data, gdir / f"{test.label}__{test.session}__{test.test_name}.png", params)
+                        plot_test(test, plot_data, gdir / f"{test.label}__{test.session}__{test.test_name}", params)
 
     if not rows:
         print("Nada para analisar.")
@@ -128,6 +128,8 @@ def main() -> int:
 
     results = pd.DataFrame(rows)
     results.to_csv(out / "mann_kendall_resultados.csv", index=False, encoding="utf-8-sig")
+    if not args.csv:
+        summary_table(results).to_csv(out / "resumo_por_variavel.csv", index=False, encoding="utf-8-sig")
     comp = comparison_table(results)
     if comp is not None:
         comp.to_csv(out / "comparacao_entre_rotulos.csv", index=False, encoding="utf-8-sig")

@@ -22,14 +22,7 @@ from .mk_stats import MIN_POINTS, mann_kendall
 #   "queda"    = a metrica piora quando cai (FPS)
 #   None       = metrica de contexto (temperatura, clock...): explica a causa, nao e aging
 METRICS = {
-    # recursos que o jogo prende ao longo do tempo
-    "proc_mem_mb":      ("MB",  "aumento", "Memória física do jogo (Working Set)"),
-    "proc_private_mb":  ("MB",  "aumento", "Memória privada do jogo (Private Bytes)"),
-    "proc_handles":     ("",    "aumento", "Handles abertos pelo jogo"),
-    "proc_threads":     ("",    "aumento", "Threads do jogo"),
-    "proc_cpu_pct":     ("%",   "aumento", "CPU usada pelo jogo"),
-    "vram_mb":          ("MB",  "aumento", "VRAM usada"),
-    "ram_mb":           ("MB",  "aumento", "RAM usada (sistema)"),
+    # Mesma ordem e mesmas 22 variaveis dos graficos do relatorio (report.VARIABLES).
     # desempenho
     "fps":              ("FPS", "queda",   "FPS (renderizado)"),
     "fps_exibido":      ("FPS", "queda",   "FPS exibido (Frame Generation)"),
@@ -37,18 +30,31 @@ METRICS = {
     "gpu_time_ms":      ("ms",  "aumento", "Tempo de GPU por frame"),
     "game_thread_ms":   ("ms",  "aumento", "Tempo da game thread"),
     "render_thread_ms": ("ms",  "aumento", "Tempo da render thread"),
-    # contexto: ajudam a separar aging de aquecimento/limite de potencia
-    "gpu_temp_c":       ("°C",  None,      "Temperatura da GPU"),
-    "gpu_clock_mhz":    ("MHz", None,      "Clock da GPU"),
-    "gpu_power_w":      ("W",   None,      "Potência da GPU"),
-    "gpu_util_pct":     ("%",   None,      "Uso da GPU"),
+    # recursos que o jogo prende ao longo do tempo
+    "proc_mem_mb":      ("MB",  "aumento", "Memória física do jogo (Working Set)"),
+    "proc_private_mb":  ("MB",  "aumento", "Memória privada do jogo (Private Bytes)"),
+    "proc_threads":     ("",    "aumento", "Threads do jogo"),
+    "proc_handles":     ("",    "aumento", "Handles abertos pelo jogo"),
+    "proc_cpu_pct":     ("%",   "aumento", "CPU usada pelo jogo"),
+    # contexto: ajudam a separar aging de aquecimento/limite de potencia/outros programas
     "cpu_total_pct":    ("%",   None,      "Uso total da CPU"),
     "cpu_nucleo_max_pct": ("%", None,      "Núcleo de CPU mais ocupado"),
     "outros_cpu_pct":   ("%",   None,      "CPU usada pelos outros processos"),
+    "ram_mb":           ("MB",  "aumento", "RAM usada (sistema)"),
+    "vram_mb":          ("MB",  "aumento", "VRAM usada"),
+    "gpu_util_pct":     ("%",   None,      "Uso da GPU"),
+    "gpu_temp_c":       ("°C",  None,      "Temperatura da GPU"),
+    "gpu_clock_mhz":    ("MHz", None,      "Clock da GPU"),
+    "gpu_power_w":      ("W",   None,      "Potência da GPU"),
+    "throttle_power":   ("fração do tempo", None, "Redução de clock por energia"),
+    "throttle_thermal": ("fração do tempo", None, "Redução de clock por temperatura"),
 }
-PLOT_METRICS = ["proc_private_mb", "proc_mem_mb", "proc_handles", "vram_mb", "fps", "frametime_p99_ms"]
+# Colunas do CSV que nao sao variaveis medidas. Qualquer outra coluna numerica que nao esteja
+# em METRICS (ex.: uma coluna nova no futuro) tambem e analisada, como "personalizada".
+NOT_VARIABLES = {"timestamp_utc", "horas", "execucao"}
 CONSOLE_METRICS = ["proc_private_mb", "proc_mem_mb", "proc_handles", "proc_threads", "vram_mb",
                    "fps", "fps_exibido", "frametime_p99_ms"]
+PER_IMAGE = 6   # graficos por imagem (3 linhas x 2 colunas), como em report.plot_all_variables
 
 
 @dataclass
@@ -58,7 +64,7 @@ class Params:
     alpha: float = 0.05
     method: str = "hamed_rao"     # qual teste decide: "hamed_rao" ou "original"
     max_lag: int | None = None
-    metrics: list[str] = field(default_factory=lambda: list(METRICS))
+    metrics: list[str] | None = None   # None = todas as variaveis do CSV
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -178,27 +184,43 @@ def analyze_one(hours: np.ndarray, values: np.ndarray, params: Params, direction
     }
 
 
+def metric_info(metric: str):
+    """(unidade, direcao, descricao); colunas fora de METRICS viram "personalizada"."""
+    return METRICS.get(metric, ("", "", metric))
+
+
+def metrics_of(df: pd.DataFrame, params: Params) -> list[str]:
+    """Variaveis a analisar: as pedidas em --metricas ou todas as colunas medidas do CSV."""
+    if params.metrics:
+        return list(params.metrics)
+    extra = [c for c in df.columns if c not in METRICS and c not in NOT_VARIABLES
+             and pd.to_numeric(df[c], errors="coerce").notna().any()]
+    return list(METRICS) + extra
+
+
 def analyze_test(test: TestData, params: Params) -> tuple[list[dict], dict]:
-    """Analisa todas as metricas de um teste. Devolve (linhas, series_para_grafico)."""
+    """Analisa todas as variaveis de um teste. Devolve (linhas, series_para_grafico).
+
+    Toda variavel aparece no resultado: as que nao tem amostras (ex.: fps_exibido sem
+    Frame Generation, game_thread_ms no Wukong) ficam com sinal "sem dados".
+    """
     rows, plot_data = [], {}
     if test.t0 is None:
         return rows, plot_data
-    for metric in params.metrics:
-        if metric not in METRICS:
-            continue
-        unit, direction, desc = METRICS[metric]
-        df = test.df
-        if metric not in df:
-            continue
-        numeric = pd.to_numeric(df[metric], errors="coerce")
-        if numeric.notna().sum() == 0 or (numeric.fillna(0) == 0).all():
-            continue  # sem dados (ex.: fps_exibido sem Frame Generation)
-        parts = prepare_series(df, metric, test.segments, test.t0, params)
+    df = test.df
+    for metric in metrics_of(df, params):
+        unit, direction, desc = metric_info(metric)
+        numeric = pd.to_numeric(df[metric], errors="coerce") if metric in df else None
+        parts = prepare_series(df, metric, test.segments, test.t0, params) \
+            if numeric is not None and numeric.notna().any() else []
+        full = _row_base(test, metric, unit, direction, desc, "completo")
         if not parts:
+            full.update({"n": 0, "sinal_de_envelhecimento": "sem dados"})
+            rows.append(full)
+            plot_data[metric] = None
             continue
         hours = np.concatenate([p[1] for p in parts])
         values = np.concatenate([p[2] for p in parts])
-        full = _row_base(test, metric, unit, direction, desc, "completo")
         full.update(analyze_one(hours, values, params, direction))
         rows.append(full)
         seg_rows = []
@@ -255,6 +277,30 @@ def comparison_table(results: pd.DataFrame) -> pd.DataFrame | None:
     return pivot[ordered].reset_index()
 
 
+def summary_table(results: pd.DataFrame) -> pd.DataFrame:
+    """Uma linha por variavel e duas colunas por teste (tendencia e Sen/h): facil de comparar
+    os testes entre si (ex.: 01_sem_dlss x 02_dlss x 07_fsr)."""
+    full = results[results["trecho"] == "completo"].copy()
+    # coluna = teste; se o mesmo teste aparece em mais de uma sessao, acrescenta a sessao
+    full["coluna"] = full["teste"].astype(str)
+    if full["rotulo"].nunique() > 1:
+        full["coluna"] = full["rotulo"].astype(str) + " " + full["coluna"]
+    dup = full.groupby("coluna")["sessao"].transform("nunique") > 1
+    full.loc[dup, "coluna"] = full.loc[dup, "coluna"] + " (" + full.loc[dup, "sessao"].astype(str) + ")"
+    if "tendencia_decisao" not in full:
+        full["tendencia_decisao"] = np.nan
+    if "sen_por_hora" not in full:
+        full["sen_por_hora"] = np.nan
+    full["tendencia"] = full["tendencia_decisao"].fillna(full["sinal_de_envelhecimento"])
+    order = list(dict.fromkeys(full["metrica"]))
+    info = full.drop_duplicates("metrica").set_index("metrica")[["descricao", "unidade", "tipo"]]
+    wide = full.pivot_table(index="metrica", columns="coluna", values=["tendencia", "sen_por_hora"],
+                            aggfunc="first", dropna=False)
+    wide.columns = [f"{col} | {'Sen/h' if val == 'sen_por_hora' else 'tendencia'}" for val, col in wide.columns]
+    wide = wide[sorted(wide.columns)]
+    return info.join(wide).reindex(order).reset_index()
+
+
 def fmt_p(p) -> str:
     if p is None or (isinstance(p, float) and not math.isfinite(p)):
         return "n/d"
@@ -267,8 +313,10 @@ def console_summary(results: pd.DataFrame, params: Params) -> str:
     p_col = "p_hamed_rao" if params.method == "hamed_rao" else "p_original"
 
     def fmt_row(name: str, r) -> str:
-        if r["sinal_de_envelhecimento"] == "dados insuficientes":
-            return f"   {name:<18} dados insuficientes (n={r['n']})"
+        if r["sinal_de_envelhecimento"] in ("dados insuficientes", "sem dados"):
+            return f"   {name:<18} {r['sinal_de_envelhecimento']} (n={r['n']})"
+        if r["tendencia_decisao"] == "constante":
+            return f"   {name:<18} constante ({r['valor_inicial_sen']:g} {r['unidade']})"
         return (f"   {name:<18} {r['tendencia_decisao']:<14} p={fmt_p(r[p_col]):<8} "
                 f"Sen={r['sen_por_hora']:+.4g} {r['unidade']}/h ({r['variacao_pct']:+.2f}% em {r['horas_analisadas']:.1f} h)"
                 f"  -> envelhecimento: {r['sinal_de_envelhecimento']}")
@@ -279,7 +327,11 @@ def console_summary(results: pd.DataFrame, params: Params) -> str:
             f"  (atencao: {restarts} reinicio(s); o reinicio zera a memoria, entao o resultado"
             f" de cada execucao e o mais confiavel)" if restarts else ""))
         segs = results[(results["rotulo"] == label) & (results["teste"] == test) & (results["trecho"] != "completo")]
-        for metric in CONSOLE_METRICS + [m for m in grp["metrica"] if m not in CONSOLE_METRICS and METRICS.get(m, (0, 1))[1] == "aumento"]:
+        main = [m for m in CONSOLE_METRICS if m in set(grp["metrica"])]
+        others = [m for m in grp["metrica"] if m not in CONSOLE_METRICS]
+        for k, metric in enumerate(main + others):
+            if k == len(main) and others:
+                lines.append("   -- demais variaveis --")
             r = grp[grp["metrica"] == metric]
             if r.empty:
                 continue
@@ -296,49 +348,65 @@ def console_summary(results: pd.DataFrame, params: Params) -> str:
     return "\n".join(lines)
 
 
-def plot_test(test: TestData, plot_data: dict, out_png: Path, params: Params) -> None:
+def plot_test(test: TestData, plot_data: dict, out_prefix: Path, params: Params) -> list[Path]:
+    """Um grafico por variavel (media por janela + reta de Sen), 6 por imagem:
+    <out_prefix>_1.png, _2.png, ... Variaveis sem dados aparecem como "sem dados"."""
     from .report import INK, MUTED, SERIES, plt  # mesmo estilo dos outros graficos
-    metrics = [m for m in PLOT_METRICS if m in plot_data]
+    metrics = list(plot_data)
     if not metrics:
-        return
-    cols = 2
-    rows_n = math.ceil(len(metrics) / cols)
-    fig, axes = plt.subplots(rows_n, cols, figsize=(12, 3.6 * rows_n), squeeze=False)
+        return []
     p_key = "p_hamed_rao" if params.method == "hamed_rao" else "p_original"
-    for ax, metric in zip(axes.flat, metrics):
-        parts, res, seg_rows = plot_data[metric]
-        unit, _, desc = METRICS[metric]
-        for k, (_, h, v) in enumerate(parts):
-            ax.plot(h, v, color=SERIES[0], lw=1.2, label="Média por janela" if k == 0 else None)
-        # Sem reinicio: uma reta de Sen. Com reinicio: uma reta por trecho (o reinicio
-        # zera o estado do jogo, entao uma reta unica atravessando o salto engana).
-        fits = [(res, parts[0][1].min(), parts[-1][1].max())] if not seg_rows else \
-               [(r, h.min(), h.max()) for r, (_, h, _) in zip(seg_rows, parts)]
-        drawn = False
-        for r, h0, h1 in fits:
-            if math.isfinite(r.get("sen_por_hora", float("nan"))):
-                hh = np.array([h0, h1])
-                ax.plot(hh, r["sen_intercepto"] + r["sen_por_hora"] * hh, color=SERIES[1], lw=1.6,
-                        ls="--", label=None if drawn else "Inclinação de Sen")
-                drawn = True
-        ax.set_title(f"{desc} ({unit})" if unit else desc, pad=16)
-        if not seg_rows and math.isfinite(res.get("sen_por_hora", float("nan"))):
-            info = (f"{res['tendencia_decisao']} · p={fmt_p(res[p_key])} · "
-                    f"Sen {res['sen_por_hora']:+.3g} {unit}/h · {res['variacao_pct']:+.2f}% no período")
-        elif seg_rows:
-            info = "por execução: " + " | ".join(
-                f"{r.get('tendencia_decisao', 'n/d')} {r.get('sen_por_hora', float('nan')):+.3g} {unit}/h" for r in seg_rows)
-        else:
-            info = "dados insuficientes"
-        ax.text(0.0, 1.015, info, transform=ax.transAxes, va="bottom", ha="left", fontsize=8, color=MUTED)
-        ax.set_xlabel("Horas desde o início do teste")
-        ax.legend(loc="best")
-    for ax in list(axes.flat)[len(metrics):]:
-        ax.set_visible(False)
     method = "Hamed-Rao" if params.method == "hamed_rao" else "original"
-    fig.suptitle(f"{test.label} · {test.test_name} · Mann-Kendall ({method}), janela {params.window}, "
-                 f"aquecimento {params.warmup_min:g} min descartado", x=0.01, ha="left", color=INK,
-                 fontsize=12, fontweight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
-    fig.savefig(out_png, dpi=130)
-    plt.close(fig)
+    pages = [metrics[i:i + PER_IMAGE] for i in range(0, len(metrics), PER_IMAGE)]
+    paths = []
+    for n, page in enumerate(pages, start=1):
+        fig, axes = plt.subplots(3, 2, figsize=(12, 11), squeeze=False)
+        for ax, metric in zip(axes.flat, page):
+            unit, _, desc = metric_info(metric)
+            ax.set_title(f"{desc} ({unit})" if unit else desc, pad=16)
+            ax.set_xlabel("Horas desde o início do teste")
+            if plot_data[metric] is None:
+                ax.text(0.5, 0.5, "sem dados", transform=ax.transAxes, ha="center", va="center", color=MUTED)
+                ax.set_xticks([]); ax.set_yticks([])
+                continue
+            parts, res, seg_rows = plot_data[metric]
+            for k, (_, h, v) in enumerate(parts):
+                ax.plot(h, v, color=SERIES[0], lw=1.2, label="Média por janela" if k == 0 else None)
+            # Sem reinicio: uma reta de Sen. Com reinicio: uma reta por trecho (o reinicio
+            # zera o estado do jogo, entao uma reta unica atravessando o salto engana).
+            fits = [(res, parts[0][1].min(), parts[-1][1].max())] if not seg_rows else \
+                   [(r, h.min(), h.max()) for r, (_, h, _) in zip(seg_rows, parts)]
+            drawn = False
+            for r, h0, h1 in fits:
+                if math.isfinite(r.get("sen_por_hora", float("nan"))):
+                    hh = np.array([h0, h1])
+                    ax.plot(hh, r["sen_intercepto"] + r["sen_por_hora"] * hh, color=SERIES[1], lw=1.6,
+                            ls="--", label=None if drawn else "Inclinação de Sen")
+                    drawn = True
+            if not seg_rows and res.get("tendencia_decisao") == "constante":
+                info = "constante"
+            elif not seg_rows and math.isfinite(res.get("sen_por_hora", float("nan"))):
+                pct = res["variacao_pct"]
+                info = (f"{res['tendencia_decisao']} · p={fmt_p(res[p_key])} · "
+                        f"Sen {res['sen_por_hora']:+.3g} {unit}/h"
+                        + (f" · {pct:+.2f}% no período" if math.isfinite(pct) else ""))
+            elif seg_rows:
+                info = "por execução: " + " | ".join(
+                    f"{r.get('tendencia_decisao', 'n/d')} {r.get('sen_por_hora', float('nan')):+.3g} {unit}/h" for r in seg_rows)
+            else:
+                info = res.get("sinal_de_envelhecimento", "dados insuficientes")
+            if metric.startswith("throttle_"):
+                ax.set_ylim(-0.05, 1.05)
+            ax.text(0.0, 1.015, info, transform=ax.transAxes, va="bottom", ha="left", fontsize=8, color=MUTED)
+            ax.legend(loc="best")
+        for ax in list(axes.flat)[len(page):]:
+            ax.set_visible(False)
+        fig.suptitle(f"{test.label} · {test.test_name} · Mann-Kendall ({method}), janela {params.window}, "
+                     f"aquecimento {params.warmup_min:g} min descartado ({n}/{len(pages)})",
+                     x=0.01, ha="left", color=INK, fontsize=12, fontweight="bold")
+        fig.tight_layout(rect=(0, 0, 1, 0.95))
+        path = out_prefix.with_name(f"{out_prefix.name}_{n}.png")
+        fig.savefig(path, dpi=130)
+        plt.close(fig)
+        paths.append(path)
+    return paths
